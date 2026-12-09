@@ -1,5 +1,16 @@
 import { beforeEach, expect, mock, test } from "bun:test";
 import { FieldValue } from "firebase-admin/firestore";
+import { PassThrough } from "node:stream";
+import winston from "winston";
+import { logger } from "./logger";
+
+const lines: Record<string, unknown>[] = [];
+const logStream = new PassThrough();
+logStream.on("data", (chunk) => {
+  for (const line of chunk.toString().split("\n").filter(Boolean)) lines.push(JSON.parse(line));
+});
+logger.add(new winston.transports.Stream({ stream: logStream, format: winston.format.json() }));
+const logged = (message: string) => lines.filter((line) => line.message === message);
 
 type Data = Record<string, unknown>;
 type Write = { op: "create" | "set" | "update"; path: string; data: Data; options?: unknown };
@@ -53,6 +64,7 @@ beforeEach(() => {
   writes.length = 0;
   firestoreDown = false;
   verifyIdToken.mockClear();
+  lines.length = 0;
 });
 
 function call(method: string, path: string, authorization: string | null = "Bearer good") {
@@ -170,4 +182,46 @@ test.each(["a%2Fb", "bad%20id", "x".repeat(65)])("claim of deviceId %s → 400",
   expect(res.status).toBe(400);
   expect(await res.json()).toEqual({ error: "invalid deviceId" });
   expect(writes).toHaveLength(0);
+});
+
+test("a request logs method, path, status, ms, uid and service", async () => {
+  await call("POST", "/users");
+  const [line] = logged("request");
+  expect(line).toMatchObject({ level: "info", service: "lpg-core-api", method: "POST", path: "/users", status: 201, uid: "u1" });
+  expect(typeof line!.ms).toBe("number");
+  expect(typeof line!.timestamp).toBe("string");
+});
+
+test("401 logs at warn without uid or token", async () => {
+  await call("POST", "/users", "Bearer bad");
+  expect(logged("request")[0]).toMatchObject({ level: "warn", status: 401 });
+  expect(logged("request")[0]).not.toHaveProperty("uid");
+  expect(JSON.stringify(lines)).not.toContain("Bearer");
+});
+
+test("a signed-in request never logs the email", async () => {
+  await call("POST", "/users");
+  expect(JSON.stringify(lines)).not.toContain("u1@test.dev");
+});
+
+test("a signed-in 400 logs at warn with uid", async () => {
+  await claim("bad%20id");
+  expect(logged("request")[0]).toMatchObject({ level: "warn", status: 400, uid: "u1" });
+});
+
+test("a crash logs the error with its stack and the request at error", async () => {
+  firestoreDown = true;
+  await call("POST", "/users");
+  expect(logged("unhandled error")[0]).toMatchObject({ level: "error", method: "POST", path: "/users", error: "firestore down" });
+  expect(logged("unhandled error")[0]!.stack).toContain("firestore down");
+  expect(logged("request")[0]).toMatchObject({ level: "error", status: 500 });
+});
+
+test("a preflight logs at info without uid", async () => {
+  await app.request("/users", {
+    method: "OPTIONS",
+    headers: { Origin: "http://localhost:5173", "Access-Control-Request-Method": "POST" },
+  });
+  expect(logged("request")[0]).toMatchObject({ level: "info", method: "OPTIONS", status: 204 });
+  expect(logged("request")[0]).not.toHaveProperty("uid");
 });

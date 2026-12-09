@@ -15,7 +15,10 @@ FIREBASE_SERVICE_ACCOUNT_PATH=credentials/<service-account>.json   # same as lpg
 # or FIREBASE_SERVICE_ACCOUNT_BASE64=<base64 of the JSON>   (takes priority; use this on Vercel)
 CORS_ORIGINS=http://localhost:5173                              # comma-separated
 PORT=4000
+LOG_LEVEL=info                                                  # optional
 ```
+
+Logs: one JSON line per request (and per crash, with its stack) when `NODE_ENV=production`, which Vercel sets; read them in Vercel → Logs. Locally they print as readable lines.
 
 ## Endpoints
 
