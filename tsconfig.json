@@ -8,6 +8,8 @@
     "jsx": "react-jsx",
     "allowJs": true,
     "types": ["bun"],
+    // Vercel's TypeScript 7 build can't find the "bun" types without it.
+    "typeRoots": ["./node_modules/@types"],
 
     // Bundler mode
     "moduleResolution": "bundler",

@@ -39,3 +39,5 @@ secrets/
 *serviceAccountKey.json
 *firebase-adminsdk*.json
 /credentials
+
+.vercel
