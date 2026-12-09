@@ -1,0 +1,22 @@
+{
+  "name": "lpg-core-api",
+  "module": "src/index.ts",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "bun --watch src/index.ts",
+    "start": "bun src/index.ts",
+    "test": "bun test",
+    "typecheck": "bun check"
+  },
+  "dependencies": {
+    "firebase-admin": "^14.5.1",
+    "hono": "^4"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5"
+  },
+  "peerDependencies": {
+    "typescript": "^7"
+  }
+}

@@ -1,0 +1,173 @@
+import { beforeEach, expect, mock, test } from "bun:test";
+import { FieldValue } from "firebase-admin/firestore";
+
+type Data = Record<string, unknown>;
+type Write = { op: "create" | "set" | "update"; path: string; data: Data; options?: unknown };
+type Ref = ReturnType<typeof ref>;
+
+const docs = new Map<string, Data>();
+const writes: Write[] = [];
+let firestoreDown = false;
+
+const tokens: Record<string, { uid: string; email?: string }> = {
+  good: { uid: "u1", email: "u1@test.dev" },
+  "no-email": { uid: "u2" },
+};
+const verifyIdToken = mock(async (token: string) => {
+  const decoded = tokens[token];
+  if (!decoded) throw new Error("bad token");
+  return decoded;
+});
+
+function ref(path: string) {
+  return {
+    path,
+    async get() {
+      if (firestoreDown) throw new Error("firestore down");
+      const data = docs.get(path);
+      return { exists: data !== undefined, get: (field: string) => data?.[field] };
+    },
+    async create(data: Data) {
+      if (firestoreDown) throw new Error("firestore down");
+      if (docs.has(path)) throw Object.assign(new Error("already exists"), { code: 6 });
+      writes.push({ op: "create", path, data });
+    },
+  };
+}
+
+const fakeDb = {
+  collection: (name: string) => ({ doc: (id: string) => ref(`${name}/${id}`) }),
+  runTransaction: <T>(run: (transaction: unknown) => Promise<T>) =>
+    run({
+      get: (target: Ref) => target.get(),
+      update: (target: Ref, data: Data) => writes.push({ op: "update", path: target.path, data }),
+    }),
+};
+
+process.env.CORS_ORIGINS = "http://localhost:5173";
+mock.module("./config/firebase", () => ({ auth: { verifyIdToken }, db: fakeDb }));
+const { default: app } = await import("./index");
+
+beforeEach(() => {
+  docs.clear();
+  writes.length = 0;
+  firestoreDown = false;
+  verifyIdToken.mockClear();
+});
+
+function call(method: string, path: string, authorization: string | null = "Bearer good") {
+  const headers: Record<string, string> = authorization ? { Authorization: authorization } : {};
+  return app.request(path, { method, headers });
+}
+
+const claim = (deviceId: string) => call("POST", `/devices/${deviceId}/claim`);
+
+test("preflight from the dashboard passes without a token", async () => {
+  const res = await app.request("/users", {
+    method: "OPTIONS",
+    headers: {
+      Origin: "http://localhost:5173",
+      "Access-Control-Request-Method": "POST",
+      "Access-Control-Request-Headers": "authorization",
+    },
+  });
+  expect(res.status).toBe(204);
+  expect(res.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+});
+
+test.each([null, "Basic abc", "Bearer ", "Bearer bad"])("Authorization %p → 401", async (authorization) => {
+  const res = await call("POST", "/users", authorization);
+  expect(res.status).toBe(401);
+  expect(await res.json()).toEqual({ error: "unauthorized" });
+});
+
+test.each(["Basic abc", "Bearer "])("%p never reaches Firebase", async (authorization) => {
+  await call("POST", "/users", authorization);
+  expect(verifyIdToken).not.toHaveBeenCalled();
+});
+
+test("claim needs a token", async () => {
+  expect((await call("POST", "/devices/trigger-device-001/claim", null)).status).toBe(401);
+});
+
+test("unknown route → 404 json", async () => {
+  const res = await app.request("/nope");
+  expect(res.status).toBe(404);
+  expect(await res.json()).toEqual({ error: "not found" });
+});
+
+test("sign-up creates users/{uid} with email and createdAt → 201", async () => {
+  const res = await call("POST", "/users");
+  expect(res.status).toBe(201);
+  expect(await res.json()).toEqual({ uid: "u1", email: "u1@test.dev", deviceId: null });
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toMatchObject({ op: "create", path: "users/u1", data: { email: "u1@test.dev" } });
+  expect((writes[0]!.data.createdAt as FieldValue).isEqual(FieldValue.serverTimestamp())).toBe(true);
+});
+
+test("sign-up for an existing user → 409, nothing written", async () => {
+  docs.set("users/u1", { email: "u1@test.dev", deviceId: "trigger-device-001" });
+  const res = await call("POST", "/users");
+  expect(res.status).toBe(409);
+  expect(await res.json()).toEqual({ error: "user already exists" });
+  expect(writes).toHaveLength(0);
+});
+
+test("a token without email signs up with email null", async () => {
+  expect(await (await call("POST", "/users", "Bearer no-email")).json()).toEqual({ uid: "u2", email: null, deviceId: null });
+});
+
+test("a Firestore failure → 500 json", async () => {
+  firestoreDown = true;
+  const res = await call("POST", "/users");
+  expect(res.status).toBe(500);
+  expect(await res.json()).toEqual({ error: "internal error" });
+});
+
+test("GET /users returns the stored user", async () => {
+  docs.set("users/u1", { email: "u1@test.dev", deviceId: "trigger-device-001" });
+  const res = await call("GET", "/users");
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({ uid: "u1", email: "u1@test.dev", deviceId: "trigger-device-001" });
+});
+
+test("GET /users before sign-up → 404", async () => {
+  const res = await call("GET", "/users");
+  expect(res.status).toBe(404);
+  expect(await res.json()).toEqual({ error: "user not found" });
+});
+
+test("claim adds the uid to ownerUids and sets users/{uid}.deviceId", async () => {
+  docs.set("users/u1", { email: "u1@test.dev" });
+  docs.set("devices/trigger-device-001", { name: "Trigger Device 001" });
+  const res = await claim("trigger-device-001");
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({ uid: "u1", deviceId: "trigger-device-001" });
+  const [device, user] = writes;
+  expect(device).toMatchObject({ op: "update", path: "devices/trigger-device-001" });
+  expect((device!.data.ownerUids as FieldValue).isEqual(FieldValue.arrayUnion("u1"))).toBe(true);
+  expect(user).toEqual({ op: "update", path: "users/u1", data: { deviceId: "trigger-device-001" } });
+});
+
+test("claim of an unknown device → 404, nothing written", async () => {
+  docs.set("users/u1", { email: "u1@test.dev" });
+  const res = await claim("missing-device");
+  expect(res.status).toBe(404);
+  expect(await res.json()).toEqual({ error: "device not found" });
+  expect(writes).toHaveLength(0);
+});
+
+test("claim before sign-up → 403, nothing written", async () => {
+  docs.set("devices/trigger-device-001", { name: "Trigger Device 001" });
+  const res = await claim("trigger-device-001");
+  expect(res.status).toBe(403);
+  expect(await res.json()).toEqual({ error: "user not registered" });
+  expect(writes).toHaveLength(0);
+});
+
+test.each(["a%2Fb", "bad%20id", "x".repeat(65)])("claim of deviceId %s → 400", async (deviceId) => {
+  const res = await claim(deviceId);
+  expect(res.status).toBe(400);
+  expect(await res.json()).toEqual({ error: "invalid deviceId" });
+  expect(writes).toHaveLength(0);
+});
