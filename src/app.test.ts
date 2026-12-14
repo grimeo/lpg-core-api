@@ -74,6 +74,13 @@ function call(method: string, path: string, authorization: string | null = "Bear
 
 const claim = (deviceId: string) => call("POST", `/devices/${deviceId}/claim`);
 
+const rename = (deviceId: string, body: unknown) =>
+  app.request(`/devices/${deviceId}`, {
+    method: "PATCH",
+    headers: { Authorization: "Bearer good", "Content-Type": "application/json" },
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+
 test("preflight from the dashboard passes without a token", async () => {
   const res = await app.request("/users", {
     method: "OPTIONS",
@@ -181,6 +188,49 @@ test.each(["a%2Fb", "bad%20id", "x".repeat(65)])("claim of deviceId %s → 400",
   const res = await claim(deviceId);
   expect(res.status).toBe(400);
   expect(await res.json()).toEqual({ error: "invalid deviceId" });
+  expect(writes).toHaveLength(0);
+});
+
+test("preflight for a PATCH from the dashboard passes", async () => {
+  const res = await app.request("/devices/cu-001", {
+    method: "OPTIONS",
+    headers: {
+      Origin: "http://localhost:5173",
+      "Access-Control-Request-Method": "PATCH",
+      "Access-Control-Request-Headers": "authorization,content-type",
+    },
+  });
+  expect(res.status).toBe(204);
+  expect(res.headers.get("access-control-allow-methods")).toContain("PATCH");
+});
+
+test("rename by an owner sets the trimmed name", async () => {
+  docs.set("devices/cu-001", { ownerUids: ["u1"] });
+  const res = await rename("cu-001", { name: "  Kitchen  " });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({ deviceId: "cu-001", name: "Kitchen" });
+  expect(writes).toEqual([{ op: "update", path: "devices/cu-001", data: { name: "Kitchen" } }]);
+});
+
+test("rename by someone else → 403, nothing written", async () => {
+  docs.set("devices/cu-001", { ownerUids: ["u9"] });
+  const res = await rename("cu-001", { name: "Kitchen" });
+  expect(res.status).toBe(403);
+  expect(await res.json()).toEqual({ error: "not an owner" });
+  expect(writes).toHaveLength(0);
+});
+
+test("rename of an unknown device → 404", async () => {
+  const res = await rename("missing-device", { name: "Kitchen" });
+  expect(res.status).toBe(404);
+  expect(await res.json()).toEqual({ error: "device not found" });
+});
+
+test.each([{ name: "   " }, { name: "x".repeat(33) }, { name: 5 }, {}, "not json"])("rename with %p → 400", async (body) => {
+  docs.set("devices/cu-001", { ownerUids: ["u1"] });
+  const res = await rename("cu-001", body);
+  expect(res.status).toBe(400);
+  expect(await res.json()).toEqual({ error: "invalid name" });
   expect(writes).toHaveLength(0);
 });
 
