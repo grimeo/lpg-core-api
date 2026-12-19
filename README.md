@@ -116,3 +116,4 @@ Response `200`:
 | `bun run deploy` | deploy to Vercel with the `.env` values |
 | `bun test` | route tests, Firebase faked |
 | `bun run typecheck` | type check |
+| `bun run unclaim <uid> <deviceId>` | remove one user's ownership of a device (`devices.ownerUids`, `users.deviceId`); the device and its data stay |
